@@ -1,0 +1,230 @@
+diff --git a/src/ip.cpp b/src/ip.cpp
+index 98804e8..f9a89c5 100644
+--- a/src/ip.cpp
++++ b/src/ip.cpp
+@@ -23,6 +23,12 @@
+ #include "tcp.hpp"
+ #ifdef ZMQ_HAVE_IPC
+ #include "ipc_address.hpp"
++#include <atomic>
++// Don't try ipc if it fails once
++namespace zmq
++{
++static std::atomic<bool> try_ipc_first (true);
++}
+ #endif
+
+ #include <direct.h>
+@@ -555,9 +561,14 @@ int zmq::make_fdpair (fd_t *r_, fd_t *w_)
+
+     // It appears that a lack of runtime AF_UNIX support
+     // can fail in more than one way.
+-    // At least: open_socket can fail or later in bind
++    // At least: open_socket can fail or later in bind or even in connect after bind
+     bool ipc_fallback_on_tcpip = true;
+
++    if (!zmq::try_ipc_first.load (std::memory_order_relaxed)) {
++        // a past ipc attempt failed, skip straight to try_tcpip in the future;
++        goto try_tcpip;
++    }
++
+     //  Create a listening socket.
+     const SOCKET listener = open_socket (AF_UNIX, SOCK_STREAM, 0);
+     if (listener == retired_fd) {
+@@ -565,7 +576,11 @@ int zmq::make_fdpair (fd_t *r_, fd_t *w_)
+         goto try_tcpip;
+     }
+
+-    create_ipc_wildcard_address (dirname, filename);
++    rc = create_ipc_wildcard_address (dirname, filename);
++    if (rc != 0) {
++        // This may happen if tmpfile creation fails
++        goto error_closelistener;
++    }
+
+     //  Initialise the address structure.
+     rc = address.resolve (filename.c_str ());
+@@ -581,8 +596,7 @@ int zmq::make_fdpair (fd_t *r_, fd_t *w_)
+         goto error_closelistener;
+     }
+     // if we got here, ipc should be working,
+-    // so raise any remaining errors
+-    ipc_fallback_on_tcpip = false;
++    // but there are at least some cases where connect can still fail
+
+     //  Listen for incoming connections.
+     rc = listen (listener, 1);
+@@ -593,11 +607,11 @@ int zmq::make_fdpair (fd_t *r_, fd_t *w_)
+
+     rc = getsockname (listener, reinterpret_cast<struct sockaddr *> (&lcladdr),
+                       &lcladdr_len);
+-    wsa_assert (rc != -1);
++    wsa_assert (rc == 0);
+
+     //  Create the client socket.
+     *w_ = open_socket (AF_UNIX, SOCK_STREAM, 0);
+-    if (*w_ == -1) {
++    if (*w_ == retired_fd) {
+         errno = wsa_error_to_errno (WSAGetLastError ());
+         goto error_closelistener;
+     }
+@@ -605,12 +619,22 @@ int zmq::make_fdpair (fd_t *r_, fd_t *w_)
+     //  Connect to the remote peer.
+     rc = ::connect (*w_, reinterpret_cast<const struct sockaddr *> (&lcladdr),
+                     lcladdr_len);
+-    if (rc == -1) {
++    if (rc != 0) {
++        errno = wsa_error_to_errno (WSAGetLastError ());
+         goto error_closeclient;
+     }
+-
++    //  Accept the connection. This can still fail even though connect
++    //  succeeded (for example when running out of socket handles), so
++    //  fall back to TCP/IP instead of aborting in that case.
+     *r_ = accept (listener, NULL, NULL);
+-    errno_assert (*r_ != -1);
++    if (*r_ == retired_fd) {
++        errno = wsa_error_to_errno (WSAGetLastError ());
++        goto error_closeclient;
++    }
++
++    // if we got here, ipc is fully working,
++    // so raise any remaining errors
++    ipc_fallback_on_tcpip = false;
+
+     //  Close the listener socket, we don't need it anymore.
+     rc = closesocket (listener);
+@@ -632,6 +656,7 @@ error_closeclient:
+     saved_errno = errno;
+     rc = closesocket (*w_);
+     wsa_assert (rc == 0);
++    *w_ = retired_fd;
+     errno = saved_errno;
+
+ error_closelistener:
+@@ -659,9 +684,13 @@ error_closelistener:
+
+ try_tcpip:
+     // try to fallback to TCP/IP
+-    // TODO: maybe remember this decision permanently?
+-#endif
+-
++    rc = make_fdpair_tcpip (r_, w_);
++    if (rc == 0 && zmq::try_ipc_first.load (std::memory_order_relaxed)) {
++        // ipc didn't work but tcp/ip did; skip ipc in the future
++        zmq::try_ipc_first.store (false, std::memory_order_relaxed);
++    }
++    return rc;
++#endif // ZMQ_HAVE_IPC
+     return make_fdpair_tcpip (r_, w_);
+ #elif defined ZMQ_HAVE_OPENVMS
+
+@@ -880,7 +909,13 @@ int zmq::create_ipc_wildcard_address (std::string &path_, std::string &file_)
+
+     {
+         const errno_t rc = _wtmpnam_s (buffer);
+-        errno_assert (rc == 0);
++        if (rc != 0) {
++            //  Do not abort here: this can fail when the temporary
++            //  directory is misconfigured. Callers either fall back to
++            //  TCP or report an error to the user.
++            errno = rc;
++            return -1;
++        }
+     }
+
+     // TODO or use CreateDirectoryA and specify permissions?
+@@ -891,6 +926,11 @@ int zmq::create_ipc_wildcard_address (std::string &path_, std::string &file_)
+
+     char *tmp = widechar_to_utf8 (buffer);
+     if (tmp == 0) {
++        //  Remove the directory we just created, so that a failed
++        //  conversion does not leak it.
++        const int saved_errno = errno;
++        _wrmdir (buffer);
++        errno = saved_errno;
+         return -1;
+     }
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d342202..fa7b1f2 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -106,6 +106,9 @@ endif()
+
+ if(ZMQ_HAVE_IPC)
+   list(APPEND tests test_ipc_wildcard test_pair_ipc test_reqrep_ipc test_rebind_ipc)
++  if(WIN32)
++    list(APPEND tests test_windows_ipc_fallback)
++  endif()
+ endif()
+
+ if(NOT WIN32)
+diff --git b/tests/test_windows_ipc_fallback.cpp b/tests/test_windows_ipc_fallback.cpp
+new file mode 100644
+index 0000000..7101510
+--- /dev/null
++++ b/tests/test_windows_ipc_fallback.cpp
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: MPL-2.0 */
++
++#include "testutil.hpp"
++#include "testutil_unity.hpp"
++
++#if defined ZMQ_HAVE_WINDOWS && defined ZMQ_HAVE_IPC
++
++#include <stdio.h>
++#include <stdlib.h>
++
++SETUP_TEARDOWN_TESTCONTEXT
++
++void test_ipc_fallback_with_bad_tmp ()
++{
++    //  Starting the I/O thread creates the signaler. With an unusable TMP,
++    //  creating the AF_UNIX socket pair must fall back to TCP/IP instead
++    //  of aborting in the poller with "Bad file descriptor".
++    void *sock = test_context_socket (ZMQ_PUSH);
++    TEST_ASSERT_SUCCESS_ERRNO (zmq_bind (sock, "tcp://127.0.0.1:*"));
++    test_context_socket_close (sock);
++}
++
++static void set_tmp (const wchar_t *value_)
++{
++    if (_wputenv_s (L"TMP", value_) != 0) {
++        fprintf (stderr, "failed to set TMP\n");
++        exit (1);
++    }
++}
++
++int main ()
++{
++    //  _wtmpnam_s caches the value of TMP on first use, so TMP has to be
++    //  made invalid before the first libzmq context/socket is created.
++    wchar_t old_tmp[32767] = {0};
++    size_t old_tmp_len = 0;
++    if (_wgetenv_s (&old_tmp_len, old_tmp, 32767, L"TMP") != 0) {
++        fprintf (stderr, "failed to read TMP\n");
++        return 1;
++    }
++
++    setup_test_environment ();
++
++    set_tmp (L"C:\\zmq-test-no-such-dir\\tmp");
++
++    UNITY_BEGIN ();
++    RUN_TEST (test_ipc_fallback_with_bad_tmp);
++    const int rc = UNITY_END ();
++
++    set_tmp (old_tmp);
++
++    return rc;
++}
++
++#else
++
++int main ()
++{
++    return 77; //  test skipped: requires Windows and IPC support
++}
++
++#endif

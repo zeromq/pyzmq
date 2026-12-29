@@ -188,6 +188,11 @@ Only the default versions are supported and there is no guarantee that bundling 
 
 ### Windows notes
 
+Windows wheels use wepoll for `ipc://` support. Building the default bundled
+libzmq 4.3.5 on Windows requires Git to apply the IPC signaler fixes.
+If you supply `PYZMQ_LIBZMQ_URL` or link an external libzmq, the build leaves
+that source or library unchanged.
+
 I'm not at all confident in building things on Windows, but so far things work in CI.
 I've done my best to expose options to allow users to override things if they don't work,
 but it's not really meant to be customizable; it's meant to allow you to workaround my mistakes without waiting for a release.
