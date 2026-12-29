@@ -95,10 +95,6 @@ if (PYZMQ_LIBSODIUM_VERSION AND NOT PYZMQ_LIBSODIUM_URL)
   set(PYZMQ_LIBSODIUM_URL "https://download.libsodium.org/libsodium/releases/libsodium-${PYZMQ_LIBSODIUM_VERSION}.tar.gz")
 endif()
 
-if (PYZMQ_LIBZMQ_VERSION AND NOT PYZMQ_LIBZMQ_URL)
-  set(PYZMQ_LIBZMQ_URL "https://github.com/zeromq/libzmq/releases/download/v${PYZMQ_LIBZMQ_VERSION}/zeromq-${PYZMQ_LIBZMQ_VERSION}.tar.gz")
-endif()
-
 #------- bundle libzmq ------
 
 if (NOT ZMQ_PREFIX)
@@ -370,9 +366,23 @@ if (ZMQ_PREFIX STREQUAL "bundled")
     set(API_POLLER "select" CACHE STRING "Set API Poller (default: select)")
   endif()
 
+  if(PYZMQ_LIBZMQ_VERSION AND NOT PYZMQ_LIBZMQ_URL)
+    set(PYZMQ_LIBZMQ_URL "https://github.com/zeromq/libzmq/releases/download/v${PYZMQ_LIBZMQ_VERSION}/zeromq-${PYZMQ_LIBZMQ_VERSION}.tar.gz")
+    if(WIN32 AND PYZMQ_LIBZMQ_VERSION STREQUAL "4.3.5")
+      # Backport zeromq/libzmq #4732, #4734 and #4950 for Windows IPC signalers.
+      find_package(Git REQUIRED)
+      set(libzmq_patch
+        URL_HASH SHA256=6653ef5910f17954861fe72332e68b03ca6e4d9c7160eb3a8de5a5a913bfab43
+        PATCH_COMMAND "${GIT_EXECUTABLE}" --work-tree=. -c core.autocrlf=false apply
+          "${CMAKE_CURRENT_SOURCE_DIR}/cmake/libzmq-4.3.5-windows-ipc.patch"
+      )
+    endif()
+  endif()
+
   FetchContent_Declare(bundled_libzmq
     URL ${PYZMQ_LIBZMQ_URL}
     PREFIX ${BUNDLE_DIR}
+    ${libzmq_patch}
   )
   FetchContent_MakeAvailable(bundled_libzmq)
   configure_file("${bundled_libzmq_SOURCE_DIR}/LICENSE" "${LICENSE_DIR}/LICENSE.zeromq.txt" COPYONLY)

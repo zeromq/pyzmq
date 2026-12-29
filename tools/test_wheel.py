@@ -5,6 +5,7 @@ Just import things
 
 import os
 import platform
+import subprocess
 import sys
 from fnmatch import fnmatch
 
@@ -20,12 +21,25 @@ except ImportError:
 def test_has(feature):
     import zmq
 
-    if feature == 'ipc' and sys.platform.startswith('win32'):
-        # IPC support is broken in enough cases on Windows
-        # that we can't ship wheels with it (for now)
-        assert not zmq.has(feature)
-    else:
-        assert zmq.has(feature)
+    assert zmq.has(feature)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows IPC signaler")
+def test_windows_ipc_fallback(tmp_path):
+    # The CRT caches TMP on first use. A failed signaler must not abort Python.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import zmq\n"
+            "with zmq.Context() as ctx, ctx.socket(zmq.PUSH) as sock:\n"
+            "    sock.bind('tcp://127.0.0.1:*')",
+        ],
+        env={**os.environ, "TMP": str(tmp_path / "missing")},
+        check=True,
+        timeout=30,
+    )
 
 
 def test_simple_socket():
